@@ -15,6 +15,18 @@ enum ClaudeOAuthEngine {
         let planLabel: String?
     }
 
+    /// Why a fetch produced no snapshot — surfaced in the UI so a failed
+    /// fetch reads as "unavailable right now", never as a made-up number.
+    enum Outcome {
+        case success(Snapshot)
+        /// HTTP 429 — the endpoint rate-limits bursts; numbers come back on a later poll.
+        case rateLimited
+        /// Network error, non-200 status, or a response we couldn't parse.
+        case unavailable
+        /// Primary account only: Claude Code has no stored credentials.
+        case noCredentials
+    }
+
     private struct Credentials {
         let accessToken: String
         let rateLimitTier: String?
@@ -61,31 +73,34 @@ enum ClaudeOAuthEngine {
         )
     }
 
-    /// Snapshot for the primary account, using the credentials Claude Code
+    /// Fetch for the primary account, using the credentials Claude Code
     /// itself stored (Keychain or ~/.claude/.credentials.json).
-    static func computeSnapshot() -> Snapshot? {
-        guard let creds = loadCredentials() else { return nil }
-        return computeSnapshot(
+    static func fetchPrimary() -> Outcome {
+        guard let creds = loadCredentials() else { return .noCredentials }
+        return fetch(
             accessToken: creds.accessToken,
             planLabel: planLabel(rateLimitTier: creds.rateLimitTier, subscriptionType: creds.subscriptionType)
         )
     }
 
-    /// Snapshot for any account given a bare OAuth bearer token. Raw tokens
+    /// Fetch for any account given a bare OAuth bearer token. Raw tokens
     /// carry no plan metadata, so the caller supplies the plan label (or nil).
-    static func computeSnapshot(accessToken: String, planLabel: String?) -> Snapshot? {
-        guard let json = fetchUsageJSON(accessToken: accessToken) else { return nil }
-        guard let session = window(json, keys: ["five_hour"]) else { return nil }
+    static func fetch(accessToken: String, planLabel: String?) -> Outcome {
+        let response = fetchUsageJSON(accessToken: accessToken)
+        if response.statusCode == 429 { return .rateLimited }
+        guard let json = response.json, let session = window(json, keys: ["five_hour"]) else {
+            return .unavailable
+        }
         let weekly = window(json, keys: ["seven_day"])
 
         let now = Date()
-        return Snapshot(
+        return .success(Snapshot(
             sessionPercent: session.utilization,
             sessionResetsLabel: relativeLabel(until: session.resetsAt, now: now),
             weeklyPercent: weekly?.utilization ?? 0,
             weeklyResetsLabel: weekly.map { relativeLabel(until: $0.resetsAt, now: now) } ?? "unknown",
             planLabel: planLabel
-        )
+        ))
     }
 
     private static func window(_ json: [String: Any], keys: [String]) -> (utilization: Double, resetsAt: Date?)? {
@@ -150,8 +165,8 @@ enum ClaudeOAuthEngine {
         return plan
     }
 
-    private static func fetchUsageJSON(accessToken: String) -> [String: Any]? {
-        guard let url = URL(string: "https://api.anthropic.com/api/oauth/usage") else { return nil }
+    private static func fetchUsageJSON(accessToken: String) -> (json: [String: Any]?, statusCode: Int?) {
+        guard let url = URL(string: "https://api.anthropic.com/api/oauth/usage") else { return (nil, nil) }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 10
@@ -162,13 +177,16 @@ enum ClaudeOAuthEngine {
 
         let semaphore = DispatchSemaphore(value: 0)
         var result: [String: Any]?
+        var statusCode: Int?
         let task = URLSession.shared.dataTask(with: request) { data, response, _ in
             defer { semaphore.signal() }
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200, let data else { return }
+            guard let http = response as? HTTPURLResponse else { return }
+            statusCode = http.statusCode
+            guard http.statusCode == 200, let data else { return }
             result = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         }
         task.resume()
         _ = semaphore.wait(timeout: .now() + 12)
-        return result
+        return (result, statusCode)
     }
 }

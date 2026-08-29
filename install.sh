@@ -30,6 +30,5 @@ echo "Launching…"
 open "$DEST"
 
 echo ""
-echo "Done. Look for the gauge icon in your menu bar and the floating pill on"
-echo "the right edge of your screen. Click either one, then the gear icon, to"
-echo "turn on \"Launch at login\" so it starts automatically from now on."
+echo "Done. Look for the gauge icon in your menu bar. Click it, then the gear"
+echo "icon, to turn on \"Launch at login\" so it starts automatically from now on."

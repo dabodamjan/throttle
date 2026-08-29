@@ -6,7 +6,7 @@ import AppKit
 /// monochrome marks specifically for representing AI providers in UI like this.
 /// Rasterized via QuickLook's SVG renderer rather than loaded as SVG directly:
 /// AppKit's own NSImage SVG loader doesn't honor fill-rule="evenodd" correctly
-/// and rendered Gemini's self-overlapping path as a near-invisible sliver.
+/// on self-overlapping paths and rendered some marks as near-invisible slivers.
 struct BrandMark: View {
     let tool: ToolUsage.Tool
     var size: CGFloat = 18
@@ -38,7 +38,6 @@ struct BrandMark: View {
         switch tool {
         case .claude, .claudeB, .claudeC: name = "claude"
         case .codex: name = "openai"
-        case .gemini: name = "gemini"
         }
         guard let url = Bundle.module.url(forResource: name, withExtension: "png", subdirectory: "Brand"),
               let image = NSImage(contentsOf: url)

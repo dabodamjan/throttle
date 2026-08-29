@@ -5,12 +5,6 @@ final class UsageStore: ObservableObject {
     @Published private(set) var items: [ToolUsage] = []
     @Published private(set) var lastUpdated: Date? = nil
 
-    @Published var sessionBudget: Double {
-        didSet { UserDefaults.standard.set(sessionBudget, forKey: Keys.sessionBudget) }
-    }
-    @Published var weeklyBudget: Double {
-        didSet { UserDefaults.standard.set(weeklyBudget, forKey: Keys.weeklyBudget) }
-    }
     @Published var notificationsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(notificationsEnabled, forKey: Keys.notificationsEnabled)
@@ -22,18 +16,15 @@ final class UsageStore: ObservableObject {
     }
 
     private enum Keys {
-        static let sessionBudget = "throttle.sessionBudget"
-        static let weeklyBudget = "throttle.weeklyBudget"
         static let notificationsEnabled = "throttle.notificationsEnabled"
     }
 
     private var timer: Timer?
+    private var refreshInFlight = false
+    private let refreshLock = NSLock()
 
     init() {
         let defaults = UserDefaults.standard
-        // Defaults assume a Max-tier plan; tune in Settings against your own /usage numbers.
-        self.sessionBudget = defaults.object(forKey: Keys.sessionBudget) as? Double ?? 40
-        self.weeklyBudget = defaults.object(forKey: Keys.weeklyBudget) as? Double ?? 400
         self.notificationsEnabled = defaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? true
         self.launchAtLogin = LaunchAtLogin.isEnabled
         if notificationsEnabled { UsageNotifier.requestAuthorizationIfNeeded() }
@@ -44,10 +35,19 @@ final class UsageStore: ObservableObject {
     }
 
     func refresh() {
-        let sessionBudget = self.sessionBudget
-        let weeklyBudget = self.weeklyBudget
+        // Fetches are sequential and can take a while when everything times
+        // out, so never stack a second sweep on top of a running one.
+        refreshLock.lock()
+        let alreadyRunning = refreshInFlight
+        if !alreadyRunning { refreshInFlight = true }
+        refreshLock.unlock()
+        guard !alreadyRunning else { return }
+
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.computeAndPublish(sessionBudget: sessionBudget, weeklyBudget: weeklyBudget)
+            self?.computeAndPublish()
+            self?.refreshLock.lock()
+            self?.refreshInFlight = false
+            self?.refreshLock.unlock()
         }
     }
 
@@ -68,27 +68,17 @@ final class UsageStore: ObservableObject {
         ClaudeAccount(tool: .claudeC, tokenVariable: "CLAUDE_C_OAUTH_TOKEN", planLabel: "Max 20x"),
     ]
 
-    private func computeAndPublish(sessionBudget: Double, weeklyBudget: Double) {
+    /// Gap between account fetches: three concurrent requests from one IP
+    /// trip the usage endpoint's burst limit (HTTP 429), so the accounts are
+    /// fetched one after another with a small pause instead.
+    private static let interAccountGap: TimeInterval = 0.4
+
+    private func computeAndPublish() {
         var result: [ToolUsage] = []
 
-        // Each account is an independent network fetch with its own timeout;
-        // run them concurrently so one slow/dead token never delays the rest.
-        var claudeRows: [ToolUsage.Tool: ToolUsage] = [:]
-        let lock = NSLock()
-        let group = DispatchGroup()
-        for account in Self.claudeAccounts {
-            group.enter()
-            DispatchQueue.global(qos: .utility).async {
-                let row = Self.claudeRow(for: account, sessionBudget: sessionBudget, weeklyBudget: weeklyBudget)
-                lock.lock()
-                claudeRows[account.tool] = row
-                lock.unlock()
-                group.leave()
-            }
-        }
-        group.wait()
-        for account in Self.claudeAccounts {
-            if let row = claudeRows[account.tool] { result.append(row) }
+        for (index, account) in Self.claudeAccounts.enumerated() {
+            if index > 0 { Thread.sleep(forTimeInterval: Self.interAccountGap) }
+            result.append(Self.claudeRow(for: account))
         }
 
         if let snap = CodexUsageEngine.computeSnapshot() {
@@ -107,16 +97,6 @@ final class UsageStore: ObservableObject {
             result.append(ToolUsage(tool: .codex, sessionPercent: nil, sessionResetsLabel: nil, weeklyPercent: nil, weeklyResetsLabel: nil, available: false, note: "No local Codex CLI sessions found"))
         }
 
-        result.append(ToolUsage(
-            tool: .gemini,
-            sessionPercent: nil,
-            sessionResetsLabel: nil,
-            weeklyPercent: nil,
-            weeklyResetsLabel: nil,
-            available: false,
-            note: "Google stopped serving Gemini CLI's usage API to individual accounts in June 2026 (Workspace/Enterprise unaffected)"
-        ))
-
         let notificationsEnabled = self.notificationsEnabled
         DispatchQueue.main.async {
             self.items = result
@@ -125,22 +105,31 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    private static func claudeRow(for account: ClaudeAccount, sessionBudget: Double, weeklyBudget: Double) -> ToolUsage {
-        guard let tokenVariable = account.tokenVariable else {
-            return primaryClaudeRow(sessionBudget: sessionBudget, weeklyBudget: weeklyBudget)
+    /// A Claude account's percent is ONLY ever the live number from
+    /// Anthropic's usage API. When the fetch fails (rate limit, network,
+    /// missing token) the row is plainly unavailable — never an estimate
+    /// dressed up as a percent.
+    private static func claudeRow(for account: ClaudeAccount) -> ToolUsage {
+        let outcome: ClaudeOAuthEngine.Outcome
+        if let tokenVariable = account.tokenVariable {
+            if let token = SecretsEnv.value(for: tokenVariable) {
+                outcome = ClaudeOAuthEngine.fetch(accessToken: token, planLabel: account.planLabel)
+            } else {
+                return ToolUsage(
+                    tool: account.tool,
+                    sessionPercent: nil, sessionResetsLabel: nil,
+                    weeklyPercent: nil, weeklyResetsLabel: nil,
+                    available: false,
+                    note: "No token found — set \(tokenVariable) in ~/.config/dabo/secrets.env",
+                    configured: false
+                )
+            }
+        } else {
+            outcome = ClaudeOAuthEngine.fetchPrimary()
         }
 
-        guard let token = SecretsEnv.value(for: tokenVariable) else {
-            return ToolUsage(
-                tool: account.tool,
-                sessionPercent: nil, sessionResetsLabel: nil,
-                weeklyPercent: nil, weeklyResetsLabel: nil,
-                available: false,
-                note: "No token found — set \(tokenVariable) in ~/.config/dabo/secrets.env"
-            )
-        }
-
-        if let snap = ClaudeOAuthEngine.computeSnapshot(accessToken: token, planLabel: account.planLabel) {
+        switch outcome {
+        case .success(let snap):
             return ToolUsage(
                 tool: account.tool,
                 sessionPercent: snap.sessionPercent,
@@ -150,42 +139,22 @@ final class UsageStore: ObservableObject {
                 available: true,
                 note: snap.planLabel.map { "Plan: \($0) — live from Anthropic" } ?? "Live from Anthropic"
             )
+        case .rateLimited:
+            return unavailableRow(for: account.tool, note: "Rate limited by Anthropic right now — numbers refresh on the next poll")
+        case .noCredentials:
+            return unavailableRow(for: account.tool, note: "Sign in with `claude login` to see live usage")
+        case .unavailable:
+            return unavailableRow(for: account.tool, note: "Couldn't fetch live usage from Anthropic — token may be expired or the network is down")
         }
+    }
 
-        return ToolUsage(
-            tool: account.tool,
+    private static func unavailableRow(for tool: ToolUsage.Tool, note: String) -> ToolUsage {
+        ToolUsage(
+            tool: tool,
             sessionPercent: nil, sessionResetsLabel: nil,
             weeklyPercent: nil, weeklyResetsLabel: nil,
             available: false,
-            note: "Couldn't fetch usage from Anthropic — token may be expired or the network is down"
+            note: note
         )
-    }
-
-    private static func primaryClaudeRow(sessionBudget: Double, weeklyBudget: Double) -> ToolUsage {
-        if let oauth = ClaudeOAuthEngine.computeSnapshot() {
-            return ToolUsage(
-                tool: .claude,
-                sessionPercent: oauth.sessionPercent,
-                sessionResetsLabel: oauth.sessionResetsLabel,
-                weeklyPercent: oauth.weeklyPercent,
-                weeklyResetsLabel: oauth.weeklyResetsLabel,
-                available: true,
-                note: oauth.planLabel.map { "Plan: \($0) — live from Anthropic" } ?? "Live from Anthropic"
-            )
-        }
-        if let snap = ClaudeUsageEngine.computeSnapshot(sessionBudget: sessionBudget, weeklyBudget: weeklyBudget) {
-            return ToolUsage(
-                tool: .claude,
-                sessionPercent: snap.sessionPercent,
-                sessionResetsLabel: snap.sessionResetsLabel,
-                sessionCost: snap.sessionCost,
-                weeklyPercent: snap.weeklyPercent,
-                weeklyResetsLabel: snap.weeklyResetsLabel,
-                weeklyCost: snap.weeklyCost,
-                available: true,
-                note: "Sign in with `claude login` for exact numbers — estimated cost from local logs for now"
-            )
-        }
-        return ToolUsage(tool: .claude, sessionPercent: nil, sessionResetsLabel: nil, weeklyPercent: nil, weeklyResetsLabel: nil, available: false, note: "No local Claude Code logs found")
     }
 }

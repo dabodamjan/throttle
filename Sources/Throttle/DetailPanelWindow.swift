@@ -19,9 +19,9 @@ final class DetailPanelWindow {
         )
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        // See FloatingPillWindow: AppKit's window-level shadow follows the
-        // rectangular frame, not our clipped rounded shape, so it's off here
-        // too — SwiftUI's own .shadow() modifier draws it instead.
+        // AppKit's window-level shadow follows the rectangular frame, not our
+        // clipped rounded shape — it drew a faint square edge behind the card,
+        // so it's off and SwiftUI's own .shadow() modifier draws it instead.
         panel.hasShadow = false
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
@@ -40,10 +40,10 @@ final class DetailPanelWindow {
 
     var isShown: Bool { panel.isVisible }
 
-    /// Switching tools while already open goes through `SelectionModel`
-    /// directly (see main.swift) — this is only for opening/repositioning
-    /// the window itself, so it's never called on every tab switch.
-    func show(relativeTo rect: NSRect, of view: NSView, preferOnLeft: Bool) {
+    /// Opens the panel under the menu bar status item. Tab switches while
+    /// already open go through `SelectionModel` directly — this only
+    /// positions the window itself.
+    func show(relativeTo rect: NSRect, of view: NSView) {
         guard let window = view.window, let screen = window.screen ?? NSScreen.main else { return }
 
         // Order front (invisibly) first so SwiftUI actually lays the content
@@ -58,12 +58,7 @@ final class DetailPanelWindow {
         panel.setContentSize(size)
 
         let screenRect = window.convertToScreen(view.convert(rect, to: nil))
-        var origin: NSPoint
-        if preferOnLeft {
-            origin = NSPoint(x: screenRect.minX - size.width - 10, y: screenRect.midY - size.height / 2)
-        } else {
-            origin = NSPoint(x: screenRect.midX - size.width / 2, y: screenRect.minY - size.height - 8)
-        }
+        var origin = NSPoint(x: screenRect.midX - size.width / 2, y: screenRect.minY - size.height - 8)
 
         // Keep it fully on-screen.
         origin.x = min(max(origin.x, screen.visibleFrame.minX + 8), screen.visibleFrame.maxX - size.width - 8)

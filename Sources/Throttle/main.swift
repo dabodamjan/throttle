@@ -5,7 +5,6 @@ import Combine
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var detailPanel: DetailPanelWindow!
-    private var pillWindow: FloatingPillWindow!
     private let store = UsageStore()
     private let selection = SelectionModel()
     private var cancellable: AnyCancellable?
@@ -23,41 +22,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         detailPanel = DetailPanelWindow(store: store, selection: selection)
 
-        pillWindow = FloatingPillWindow(store: store, selection: selection)
-        pillWindow.onRingTapped = { [weak self] _, view in
-            guard let self else { return }
-            // Tapping a ring already updated `selection` directly (see
-            // FloatingPillWindow's binding) — if the panel is already open
-            // that's all that needs to happen, no window repositioning.
-            guard !detailPanel.isShown else { return }
-            store.refresh()
-            detailPanel.show(relativeTo: view.bounds, of: view, preferOnLeft: true)
-        }
-        if UserDefaults.standard.object(forKey: Self.pillVisibleKey) as? Bool ?? true {
-            pillWindow.show()
-        }
-        NotificationCenter.default.addObserver(forName: .claudeBarTogglePill, object: nil, queue: .main) { [weak self] note in
-            guard let self else { return }
-            let visible = (note.userInfo?["visible"] as? Bool) ?? true
-            UserDefaults.standard.set(visible, forKey: Self.pillVisibleKey)
-            if visible { self.pillWindow.show() } else { self.pillWindow.hide() }
-        }
-
         updateStatusTitle()
         cancellable = store.$items.receive(on: DispatchQueue.main).sink { [weak self] _ in
             self?.updateStatusTitle()
         }
     }
 
-    private static let pillVisibleKey = "throttle.pillVisible"
-
-    // One session percent per signed-in Claude account, in account order
-    // (main · B · C), each tinted by its own status color. Accounts without
-    // a token just don't contribute a segment.
+    // One segment per configured Claude account, in account order (main · B ·
+    // C), each a live session percent tinted by its own status color — or a
+    // dim "—" when that account's live numbers couldn't be fetched. Only live
+    // API numbers are ever shown as a percent; there is no estimated fallback.
     private func updateStatusTitle() {
         guard let button = statusItem.button else { return }
         let font = NSFont.menuBarFont(ofSize: 0)
-        let claudeItems = store.items.filter { $0.tool.isClaudeAccount && $0.available && $0.sessionPercent != nil }
+        let claudeItems = store.items.filter { $0.tool.isClaudeAccount && $0.configured }
         guard !claudeItems.isEmpty else {
             button.attributedTitle = NSAttributedString(string: "")
             return
@@ -65,19 +43,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let title = NSMutableAttributedString(string: " ")
         for (index, item) in claudeItems.enumerated() {
-            guard let percent = item.sessionPercent else { continue }
             if index > 0 {
                 title.append(NSAttributedString(
                     string: "·",
                     attributes: [.foregroundColor: NSColor.tertiaryLabelColor, .font: font]
                 ))
             }
-            let clamped = min(999, Int(percent * 100))
-            let color = percent > 1.0 ? NSColor.red : NSColor(StatusColor.forPercent(percent))
-            title.append(NSAttributedString(
-                string: "\(clamped)%",
-                attributes: [.foregroundColor: color, .font: font]
-            ))
+            if item.available, let percent = item.sessionPercent {
+                title.append(NSAttributedString(
+                    string: "\(Int((percent * 100).rounded()))%",
+                    attributes: [.foregroundColor: NSColor(StatusColor.forPercent(percent)), .font: font]
+                ))
+            } else {
+                title.append(NSAttributedString(
+                    string: "—",
+                    attributes: [.foregroundColor: NSColor.tertiaryLabelColor, .font: font]
+                ))
+            }
         }
         button.attributedTitle = title
     }
@@ -88,7 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             detailPanel.hide()
         } else {
             store.refresh()
-            detailPanel.show(relativeTo: button.bounds, of: button, preferOnLeft: false)
+            detailPanel.show(relativeTo: button.bounds, of: button)
         }
     }
 }
